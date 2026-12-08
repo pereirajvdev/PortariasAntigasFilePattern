@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import struct
 import subprocess
 import tempfile
 from dataclasses import asdict, dataclass, field
@@ -99,7 +100,7 @@ def extract_pdf(path: Path) -> tuple[str, str]:
 
 
 def extract_doc(path: Path) -> tuple[str, str]:
-    """Extrai texto ANSI do fluxo WordDocument sem converter o .doc e sem OCR."""
+    """Extrai texto do WordDocument usando a tabela de peças do formato .doc."""
     try:
         import olefile
     except ImportError as exc:
@@ -111,7 +112,56 @@ def extract_doc(path: Path) -> tuple[str, str]:
         if not ole.exists("WordDocument"):
             raise ValueError("Fluxo WordDocument ausente no arquivo")
         raw = ole.openstream("WordDocument").read()
+        flags = int.from_bytes(raw[10:12], "little")
+        table_name = "1Table" if flags & 0x0200 else "0Table"
+        if not ole.exists(table_name):
+            raise ValueError("Tabela de texto Word ausente")
+        table = ole.openstream(table_name).read()
 
+    # FibRgFcLcb97 index 33 stores fcClx/lcbClx. The CLX PCD table maps
+    # character positions to compressed (Windows-1252) or UTF-16 text pieces.
+    try:
+        csw = int.from_bytes(raw[32:34], "little")
+        cursor = 34 + 2 * csw
+        cslw = int.from_bytes(raw[cursor:cursor + 2], "little")
+        cursor += 2 + 4 * cslw
+        pair_count = int.from_bytes(raw[cursor:cursor + 2], "little")
+        cursor += 2
+        if pair_count <= 33:
+            raise ValueError("Tabela FIB sem referência CLX")
+        fc_clx = int.from_bytes(raw[cursor + 33 * 8:cursor + 33 * 8 + 4], "little")
+        lcb_clx = int.from_bytes(raw[cursor + 33 * 8 + 4:cursor + 33 * 8 + 8], "little")
+        clx = table[fc_clx:fc_clx + lcb_clx]
+        pos = 0
+        while pos < len(clx) and clx[pos] == 0x01:
+            grpprl_size = int.from_bytes(clx[pos + 1:pos + 3], "little")
+            pos += 3 + grpprl_size
+        if pos >= len(clx) or clx[pos] != 0x02:
+            raise ValueError("Tabela CLX do Word inválida")
+        plc_size = int.from_bytes(clx[pos + 1:pos + 5], "little")
+        plc = clx[pos + 5:pos + 5 + plc_size]
+        piece_count, remainder = divmod(len(plc) - 4, 12)
+        if remainder or piece_count < 1:
+            raise ValueError("Tabela PCD do Word inválida")
+        cp_start = [int.from_bytes(plc[i * 4:(i + 1) * 4], "little") for i in range(piece_count + 1)]
+        pcd_start = 4 * (piece_count + 1)
+        chunks = []
+        for i in range(piece_count):
+            pcd = pcd_start + i * 8
+            fc_value = int.from_bytes(plc[pcd + 2:pcd + 6], "little")
+            compressed = bool(fc_value & 0x40000000)
+            fc_text = (fc_value & 0x3FFFFFFF) >> 1 if compressed else fc_value & 0x3FFFFFFF
+            char_count = cp_start[i + 1] - cp_start[i]
+            byte_count = char_count if compressed else char_count * 2
+            piece = raw[fc_text:fc_text + byte_count]
+            chunks.append(piece.decode("cp1252" if compressed else "utf-16le", errors="replace"))
+        text = "\n".join(chunks)
+        if re.search(r"\b(?:relotar|portaria|resolve)\b", fold(text)):
+            return text, "texto DOC (tabela de peças Word; sem OCR)"
+    except (IndexError, struct.error, ValueError):
+        pass
+
+    # Fallback for malformed legacy files whose piece table cannot be read.
     chunks = [chunk.decode("cp1252", errors="replace")
               for chunk in re.findall(rb"[\x20-\x7e\x80-\xff]{8,}", raw)]
     relevant = [chunk.strip() for chunk in chunks if re.search(
@@ -383,6 +433,22 @@ def analyze(path: Path) -> Result:
             sector=sectors, kind=license_type,
             confidence=90 if sectors else 85, status="identificado", suggested=suggested,
         )
+    relocation = parse_relocation_filename(path.name)
+    if relocation:
+        number, year, person, observation = relocation
+        sectors = extract_relocation_sectors(path)
+        suggested = f"Portaria nº {int(number):03d}-{year} - Relotação - {normalize_person(person)}"
+        if sectors:
+            suggested += f" - {sectors}"
+        elif observation:
+            suggested += f" - {observation}"
+        suggested += path.suffix or ".doc"
+        return Result(
+            source=path.name, method="nome original (relotação)",
+            number=number, year=year, person=normalize_person(person),
+            sector=sectors, kind="Relotação", period=observation, confidence=95 if sectors else 90,
+            status="identificado", suggested=suggested,
+        )
     try:
         if path.suffix.casefold() == ".doc":
             text, method = extract_doc(path)
@@ -631,6 +697,57 @@ def parse_health_leave_filename(filename: str) -> tuple[str, str, str, str | Non
     return str(int(header.group(1))), header.group(2), person, " - ".join(unique_sectors) if unique_sectors else None, observation
 
 
+def parse_relocation_filename(filename: str) -> tuple[str, str, str, str | None] | None:
+    """Extrai relotações a partir dos nomes originais dos documentos."""
+    stem = Path(filename).stem
+    header = re.match(r"\s*portaria\s+n[º°o]?\s*(\d{1,5})\s*[-_]\s*(20\d{2})(?!\d)", stem, re.I)
+    if not header:
+        return None
+    tail = stem[header.end():]
+    folded = fold(tail)
+    action = re.search(r"relotacao\s*[_-]*\s*", folded, re.I)
+    if not action:
+        return None
+    person_tail = tail[action.end():].strip(" _-.")
+    person_tail = re.sub(r"\s+doc$", "", person_tail, flags=re.I).strip(" _-.")
+    observation = None
+    movement = re.search(r"\bsemci\s+para\s+seg(?:\s+c)?\s*$", fold(person_tail), re.I)
+    if movement:
+        observation = "SEMCI para SEG"
+        person_tail = person_tail[:movement.start()].strip(" _-.")
+    else:
+        health = re.search(r"\s*[-_]\s*saude\s*$", fold(person_tail), re.I)
+        if health:
+            observation = "Saúde"
+            person_tail = person_tail[:health.start()].strip(" _-.")
+    person = re.sub(r"\s+", " ", person_tail).strip(" _-.")
+    if len(person.split()) < 2:
+        return None
+    return str(int(header.group(1))), header.group(2), person, observation
+
+
+def extract_relocation_sectors(path: Path) -> str | None:
+    """Lê as secretarias de origem e destino descritas no texto da relotação."""
+    if path.suffix.casefold() != ".doc":
+        return None
+    try:
+        text, _ = extract_doc(path)
+    except Exception:
+        return None
+    folded = fold(text)
+    codes = "procuradoria(?: geral(?: do municipio)?)?|educacao|saude|semma|sema|sem[m]?ada|seltc|sems|sefin|seduc|sesp|sarh|segov|seg|semap|sedeso|semosp|seplan|semci|sic|secom|sedec"
+    match = re.search(rf"\b(?:de|do|da)\s+({codes})\s+para\s+(?:a\s+|o\s+)?({codes})\b", folded)
+    if not match:
+        return None
+    aliases = {
+        "procuradoria": "PGM", "procuradoria geral": "PGM", "procuradoria geral do municipio": "PGM",
+        "educacao": "SEDUC", "saude": "SEMS", "semma": "SEMA",
+    }
+    origin = aliases.get(match.group(1), match.group(1).upper())
+    destination = aliases.get(match.group(2), match.group(2).upper())
+    return f"{origin} - {destination}"
+
+
 def available_destination(source: Path, name: str) -> Path | None:
     candidate = source.with_name(name)
     if candidate.name.casefold() == source.name.casefold():
@@ -694,6 +811,8 @@ def run(folder: Path, dry_run: bool = True, limit: int | None = None, report: Pa
         default_report = "portarias_funcao_gratificada_resultados.jsonl"
     elif "licen" in folder_type:
         default_report = "portarias_licenca_saude_resultados.jsonl"
+    elif "relot" in folder_type:
+        default_report = "portarias_relotacao_resultados.jsonl"
     else:
         default_report = "portarias_nomeacao_resultados.jsonl"
     log_path = (report or (ROOT / default_report)).resolve()
