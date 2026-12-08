@@ -449,6 +449,18 @@ def analyze(path: Path) -> Result:
             sector=sectors, kind="Relotação", period=observation, confidence=95 if sectors else 90,
             status="identificado", suggested=suggested,
         )
+    varied = parse_varied_filename(path.name)
+    if varied:
+        number, year, kind, description = varied
+        suggested = f"Portaria nº {int(number):03d}-{year} - {kind}"
+        if description:
+            suggested += f" - {description}"
+        suggested += path.suffix or ".doc"
+        return Result(
+            source=path.name, method="nome original (ato diverso)",
+            number=number, year=year, kind=kind, person=description or None,
+            confidence=85, status="identificado", suggested=suggested,
+        )
     try:
         if path.suffix.casefold() == ".doc":
             text, method = extract_doc(path)
@@ -535,7 +547,7 @@ def parse_commission_filename(filename: str) -> tuple[str, str, str] | None:
         return None
     tail = re.sub(r"^[\s_-]+", "", stem[header.end():]).strip()
     folded = fold(tail)
-    if not any(word in folded for word in ("comissao", "substitui membro", "substitutos", "processo administrativo", "institui", "desiganr", "designar")):
+    if not any(word in folded for word in ("comissao", "substitui membro", "substitutos", "processo administrativo", "institui", "desiganr")):
         return None
     description = re.sub(r"[_\s]+", " ", tail).strip(" -_.")
     description = re.sub(r"[<>:\"/\\|?*]", "", description)
@@ -726,6 +738,78 @@ def parse_relocation_filename(filename: str) -> tuple[str, str, str, str | None]
     return str(int(header.group(1))), header.group(2), person, observation
 
 
+def parse_varied_filename(filename: str) -> tuple[str, str, str, str] | None:
+    """Padroniza os atos diversos cujo tipo e descrição constam no nome original."""
+    stem = Path(filename).stem
+    header = re.match(r"\s*portaria\s+n[º°o]?\s*(\d{1,5})\s*[-_]\s*(20\d{2})(?!\d)", stem, re.I)
+    if not header:
+        return None
+    tail = stem[header.end():].strip(" _-.")
+    folded = fold(tail)
+    canonical = re.match(r"(abono de permanencia|afastamento temporario)\s*-\s*(.+)$", folded, re.I)
+    if canonical:
+        description = tail[canonical.start(2):canonical.end(2)].strip(" _-.")
+        kind = "Abono de Permanência" if canonical.group(1).startswith("abono") else "Afastamento Temporário"
+        return str(int(header.group(1))), header.group(2), kind, normalize_person(description)
+    actions = (
+        (r"interrompe\s+licenca\s+sem\s+remuneracao", "Interrupção de Licença sem Remuneração"),
+        (r"licenca\s+por\s+acidente\s+de\s+trabalho", "Licença por Acidente de Trabalho"),
+        (r"licenca\s+acidente\s+de\s+trabalho", "Licença por Acidente de Trabalho"),
+        (r"licenca\s+sem\s+remuneracao", "Licença sem Remuneração"),
+        (r"licenca\s+gestacao", "Licença Gestação"),
+        (r"licenca\s+remunerada", "Licença Remunerada"),
+        (r"tornar\s+sem\s+efeito", "Tornar sem Efeito"),
+        (r"declara\s+vago", "Declaração de Vacância"),
+        (r"concede\s+apostilamento", "Apostilamento"),
+        (r"reenquadra", "Reenquadramento"),
+        (r"disponibiliza", "Disponibilização"),
+        (r"demite", "Demissão"),
+        (r"reintegra", "Reintegração"),
+        (r"revoga", "Revogação"),
+        (r"retificar?", "Retificação"),
+        (r"pensao", "Pensão"),
+        (r"repreensao", "Repreensão"),
+        (r"designar", "Designação"),
+        (r"readaptar", "Readaptação"),
+        (r"abono\s+de\s+permanencia", "Abono de Permanência"),
+        (r"afastamento\s+temporario", "Afastamento Temporário"),
+    )
+    for pattern, kind in actions:
+        action = re.match(pattern, folded, re.I)
+        if not action:
+            continue
+        description = tail[action.end():].strip(" _-.")
+        description = re.sub(r"\s+doc$", "", description, flags=re.I).strip(" _-.")
+        description = re.sub(r"[_\s]+", " ", description).strip()
+        if description:
+            sector_map = {
+                "sems": "SEMS", "sefin": "SEFIN", "seduc": "SEDUC", "sesp": "SESP",
+                "sarh": "SARH", "seg": "SEGOV", "segov": "SEGOV", "semap": "SEMAP",
+                "sedeso": "SEDESO", "semosp": "SEMOSP", "seplan": "SEPLAN", "semci": "SEMCI",
+                "sic": "SIC", "secom": "SECOM", "seltc": "SELTC", "sema": "SEMA",
+            }
+            found_sectors = list(dict.fromkeys(
+                sector_map[code.casefold()] for code in re.findall(
+                    r"\b(SEMS|SEFIN|SEDUC|SESP|SARH|SEGOV|SEG|SEMAP|SEDESO|SEMOSP|SEPLAN|SEMCI|SIC|SECOM|SELTC|SEMA)\b",
+                    fold(description), re.I,
+                )
+            ))
+            sector_suffix = r"(?:\s*[-_()]?\s*(?:SEMS|SEFIN|SEDUC|SESP|SARH|SEGOV|SEG|SEMAP|SEDESO|SEMOSP|SEPLAN|SEMCI|SIC|SECOM|SELTC|SEMA)\s*[-_()]*)+$"
+            description = re.sub(sector_suffix, "", description, flags=re.I).strip(" _-.")
+            if kind == "Demissão":
+                description = re.sub(r"^a\s+pedido\s*[_\s-]*", "", description, flags=re.I)
+                roles = ("fiscal", "enfermeir", "auxiliar", "coordenador", "chefe", "supervisor", "tesoureiro", "assessor", "assistente", "professor")
+                folded_description = fold(description)
+                role_positions = [folded_description.find(role) for role in roles if folded_description.find(role) >= 0]
+                if role_positions:
+                    description = description[:min(role_positions)].strip(" _-.")
+            description = normalize_person(description)
+            if found_sectors:
+                description += " - " + " - ".join(found_sectors)
+        return str(int(header.group(1))), header.group(2), kind, description
+    return None
+
+
 def extract_relocation_sectors(path: Path) -> str | None:
     """Lê as secretarias de origem e destino descritas no texto da relotação."""
     if path.suffix.casefold() != ".doc":
@@ -813,6 +897,8 @@ def run(folder: Path, dry_run: bool = True, limit: int | None = None, report: Pa
         default_report = "portarias_licenca_saude_resultados.jsonl"
     elif "relot" in folder_type:
         default_report = "portarias_relotacao_resultados.jsonl"
+    elif "variad" in folder_type:
+        default_report = "portarias_variadas_resultados.jsonl"
     else:
         default_report = "portarias_nomeacao_resultados.jsonl"
     log_path = (report or (ROOT / default_report)).resolve()
