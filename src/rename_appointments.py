@@ -326,6 +326,63 @@ def analyze(path: Path) -> Result:
             kind="Afastamento Temporário", confidence=85,
             status="identificado", suggested=suggested,
         )
+    commission = parse_commission_filename(path.name)
+    if commission:
+        number, year, description = commission
+        suggested = f"Portaria nº {int(number):03d}-{year} - Comissão - {description}{path.suffix or '.doc'}"
+        return Result(
+            source=path.name, method="nome original (comissão)",
+            number=number, year=year, kind="Comissão", confidence=85,
+            status="identificado", suggested=suggested,
+        )
+    vacation = parse_vacation_premium_filename(path.name)
+    if vacation:
+        number, year, kind, person, sector = vacation
+        suggested = f"Portaria nº {int(number):03d}-{year} - Férias Prêmio - {normalize_person(person)}"
+        if sector:
+            suggested += f" - {sector}"
+        if kind == "Conversão de Férias-Prêmio":
+            suggested += " - Conversão"
+        elif kind == "Interrupção de Férias-Prêmio":
+            suggested += " - Interrupção"
+        elif kind == "Descanso de Férias-Prêmio":
+            suggested += " - Descanso"
+        suggested += path.suffix or ".doc"
+        return Result(
+            source=path.name, method="nome original (férias-prêmio)",
+            number=number, year=year, person=normalize_person(person),
+            sector=sector, kind=kind, confidence=90 if sector else 85,
+            status="identificado", suggested=suggested,
+        )
+    gratified = parse_gratified_function_filename(path.name)
+    if gratified:
+        number, year, person, function_level, sector = gratified
+        suggested = f"Portaria nº {int(number):03d}-{year} - Função Gratificada - {normalize_person(person)}"
+        if sector:
+            suggested += f" - {sector}"
+        suggested += f" - FG {function_level}"
+        suggested += path.suffix or ".doc"
+        return Result(
+            source=path.name, method="nome original (função gratificada)",
+            number=number, year=year, person=normalize_person(person),
+            position=f"FG {function_level}", sector=sector,
+            kind="Função Gratificada", confidence=90 if sector else 85,
+            status="identificado", suggested=suggested,
+        )
+    leave = parse_health_leave_filename(path.name)
+    if leave:
+        number, year, person, sectors, observation = leave
+        license_type = "Licença Doença Família" if observation else "Licença Saúde"
+        suggested = f"Portaria nº {int(number):03d}-{year} - {license_type} - {normalize_person(person)}"
+        if sectors:
+            suggested += f" - {sectors}"
+        suggested += path.suffix or ".doc"
+        return Result(
+            source=path.name, method="nome original (licença de saúde)",
+            number=number, year=year, person=normalize_person(person),
+            sector=sectors, kind=license_type,
+            confidence=90 if sectors else 85, status="identificado", suggested=suggested,
+        )
     try:
         if path.suffix.casefold() == ".doc":
             text, method = extract_doc(path)
@@ -404,6 +461,176 @@ def parse_temporary_leave_filename(filename: str) -> tuple[str, str, str] | None
     return str(int(header.group(1))), header.group(2), person
 
 
+def parse_commission_filename(filename: str) -> tuple[str, str, str] | None:
+    """Padroniza portarias de designação e composição de comissões."""
+    stem = Path(filename).stem
+    header = re.match(r"\s*portaria\s+n[º°o]?\s*(\d{1,5})\s*[-_]\s*(20\d{2})(?!\d)", stem, re.I)
+    if not header:
+        return None
+    tail = re.sub(r"^[\s_-]+", "", stem[header.end():]).strip()
+    folded = fold(tail)
+    if not any(word in folded for word in ("comissao", "substitui membro", "substitutos", "processo administrativo", "institui", "desiganr", "designar")):
+        return None
+    description = re.sub(r"[_\s]+", " ", tail).strip(" -_.")
+    description = re.sub(r"[<>:\"/\\|?*]", "", description)
+    description = re.sub(r"\s+", " ", description)
+    if not description:
+        return None
+    return str(int(header.group(1))), header.group(2), description
+
+
+def parse_vacation_premium_filename(filename: str) -> tuple[str, str, str, str, str | None] | None:
+    """Extrai portarias de conversão, concessão ou interrupção de férias-prêmio."""
+    stem = Path(filename).stem
+    header = re.match(r"\s*portaria\s+n[º°o]?\s*(\d{1,5})\s*[-_]\s*(20\d{2})(?!\d)", stem, re.I)
+    if not header:
+        return None
+    tail = stem[header.end():]
+    folded = fold(tail)
+    # Padrão já normalizado: Férias-Prêmio - Pessoa - Conversão/Interrupção.
+    canonical = re.search(
+        r"ferias[- ]premio\s*-\s*(.+?)(?:\s*-\s*(sems|seduc|sesp|sefin))?\s*-\s*(conversao|interrupcao|descanso)(?:\s*-\s*(sems|seduc|sesp|sefin))?\s*$",
+        folded, re.I,
+    )
+    if canonical:
+        person = tail[canonical.start(1):canonical.end(1)].strip(" _-.")
+        sector_value = canonical.group(2) or canonical.group(4)
+        sector = sector_value.upper() if sector_value else None
+        kind_key = canonical.group(3).casefold()
+        kind = {"conversao": "Conversão de Férias-Prêmio", "interrupcao": "Interrupção de Férias-Prêmio", "descanso": "Descanso de Férias-Prêmio"}[kind_key]
+        return str(int(header.group(1))), header.group(2), kind, person, sector
+    old_canonical = re.search(
+        r"(?:conversao de ferias-premio|interrupcao de ferias-premio)\s*-\s*(.+?)(?:\s*-\s*(sems|seduc|sesp|sefin))?\s*$",
+        folded, re.I,
+    )
+    if old_canonical:
+        person = tail[old_canonical.start(1):old_canonical.end(1)].strip(" _-.")
+        sector = old_canonical.group(2).upper() if old_canonical.group(2) else None
+        kind = "Interrupção de Férias-Prêmio" if folded.lstrip(" -_").startswith("interrupcao") else "Conversão de Férias-Prêmio"
+        return str(int(header.group(1))), header.group(2), kind, person, sector
+    plain_canonical = re.search(
+        r"ferias[- ]premio\s*-\s*(.+?)(?:\s*-\s*(sems|seduc|sesp|sefin))?\s*$",
+        folded, re.I,
+    )
+    if plain_canonical:
+        person = tail[plain_canonical.start(1):plain_canonical.end(1)].strip(" _-.")
+        sector = plain_canonical.group(2).upper() if plain_canonical.group(2) else None
+        return str(int(header.group(1))), header.group(2), "Descanso de Férias-Prêmio", person, sector
+    patterns = (
+        (r"interromper\s+ferias\s+premio\s*[-_:]*\s*(.+)$", "Interrupção de Férias-Prêmio"),
+        (r"conversao\s+ferias\s+premio(?:\s+em\s+especie)?\s*[-_:]*\s*(.+)$", "Conversão de Férias-Prêmio"),
+        (r"ferias\s+premio\s*[_-]+\s*(.+)$", "Descanso de Férias-Prêmio"),
+    )
+    match = None
+    kind = ""
+    for pattern, candidate_kind in patterns:
+        match = re.search(pattern, folded, re.I)
+        if match:
+            kind = candidate_kind
+            break
+    if not match:
+        return None
+    person = tail[match.start(1):match.end(1)]
+    person = re.sub(r"\bmat\.?\s*\d+\b", " ", person, flags=re.I)
+    sector_matches = re.findall(r"\b(SEMS|SEDUC|SESP|SEFIN)\b", person, re.I)
+    sector = sector_matches[0].upper() if len(set(s.upper() for s in sector_matches)) == 1 else None
+    person = re.sub(r"\([^)]*\)", " ", person)
+    person = re.sub(r"\b(?:SEMS|SEDUC|SESP|SEFIN)\b", " ", person, flags=re.I)
+    person = re.sub(r"\s+", " ", person).strip(" _-.")
+    if len(person.split()) < 2:
+        return None
+    return str(int(header.group(1))), header.group(2), kind, person, sector
+
+
+def parse_gratified_function_filename(filename: str) -> tuple[str, str, str, str, str | None] | None:
+    """Lê nomes históricos de portarias que nomeiam pessoas para FG."""
+    stem = Path(filename).stem
+    header = re.match(r"\s*portaria\s+n[º°o]?\s*(\d{1,5})\s*[-_]\s*(20\d{2})(?!\d)", stem, re.I)
+    if not header:
+        return None
+    tail = stem[header.end():]
+    folded = fold(tail)
+    canonical = re.search(
+        r"^\s*[-_]*\s*funcao gratificada\s*-\s*(.+?)(?:\s*-\s*(seplan|sefin|seduc|sedeso|semosp|sems|segov))?\s*-\s*fg\s*(\d{1,2})(?:\s*-\s*(seplan|sefin|seduc|sedeso|semosp|sems|segov))?\s*$",
+        folded, re.I,
+    )
+    if canonical:
+        person = tail[canonical.start(1):canonical.end(1)].strip(" _-.")
+        sector_value = canonical.group(2) or canonical.group(4)
+        sector = sector_value.upper() if sector_value else None
+        return str(int(header.group(1))), header.group(2), person, canonical.group(3).zfill(2), sector
+    function = re.search(r"\bfg\s*(\d{1,2})\s*[_-]+\s*", folded, re.I)
+    if not function:
+        return None
+    person_start = function.end()
+    person_end = len(tail)
+    sector = None
+    sector_match = re.search(r"(?:\(|-)\s*(seplan|sefin|seduc|sedeso|semosp|sem[s]?|seg|saude)\s*\)?\s*$", folded, re.I)
+    if sector_match:
+        person_end = sector_match.start()
+        sector_code = sector_match.group(1).casefold()
+        sector = "SEMS" if sector_code in {"sem", "sems", "saude"} else "SEGOV" if sector_code == "seg" else sector_code.upper()
+    person = re.sub(r"\s+", " ", tail[person_start:person_end]).strip(" _-.")
+    if len(person.split()) < 2:
+        return None
+    return str(int(header.group(1))), header.group(2), person, function.group(1).zfill(2), sector
+
+
+def parse_health_leave_filename(filename: str) -> tuple[str, str, str, str | None, str | None] | None:
+    """Extrai licenças de saúde e licenças por doença na família do nome original."""
+    stem = Path(filename).stem
+    header = re.match(r"\s*portaria\s+n[º°o]?\s*(\d{1,5})\s*[-_]\s*(20\d{2})(?!\d)", stem, re.I)
+    if not header:
+        return None
+    tail = stem[header.end():]
+    folded = fold(tail)
+    # Reprocessa os nomes normalizados, inclusive a antiga anotação final.
+    canonical = re.search(r"licenca\s+(saude|doenca\s+familia)\s*[-_:]+\s*(.+)$", folded, re.I)
+    if canonical:
+        body_start = canonical.start(2)
+        body_end = len(tail)
+        body_folded = canonical.group(2).strip()
+        observation = "Doença na Família" if canonical.group(1).startswith("doenca") else None
+        old_observation = re.search(r"\s*-\s*doenca\s+na\s+familia\s*$", body_folded, re.I)
+        if old_observation:
+            body_end = body_start + old_observation.start()
+            observation = "Doença na Família"
+        body = tail[body_start:body_end].strip(" _-.")
+        sector_codes = {
+            "sems": "SEMS", "sefin": "SEFIN", "seduc": "SEDUC", "sesp": "SESP",
+            "sarh": "SARH", "seg": "SEGOV", "segov": "SEGOV", "semap": "SEMAP",
+            "sedeso": "SEDESO", "semosp": "SEMOSP", "seplan": "SEPLAN", "sic": "SIC",
+        }
+        parts = [part.strip() for part in body.split("-") if part.strip()]
+        sectors = []
+        while parts and parts[-1].casefold() in sector_codes:
+            sectors.insert(0, sector_codes[parts.pop().casefold()])
+        person = re.sub(r"\s+", " ", " ".join(parts)).strip(" _-.")
+        if len(person.split()) >= 2:
+            return str(int(header.group(1))), header.group(2), person, " - ".join(dict.fromkeys(sectors)) or None, observation
+    action = re.search(r"licenca\s+(por\s+doenca\s+na\s+familia|saude)", folded, re.I)
+    if not action:
+        return None
+    observation = "Doença na Família" if action.group(1).startswith("por") else None
+    person_start = action.end()
+    person_tail = tail[person_start:].strip(" _-.")
+    sector_codes = {
+        "sems": "SEMS", "sefin": "SEFIN", "seduc": "SEDUC", "sesp": "SESP",
+        "sarh": "SARH", "seg": "SEGOV", "segov": "SEGOV", "semap": "SEMAP",
+        "sedeso": "SEDESO", "semosp": "SEMOSP", "seplan": "SEPLAN", "sic": "SIC",
+    }
+    sectors = [sector_codes[code.casefold()] for code in re.findall(
+        r"\(\s*(SEMS|SEFIN|SEDUC|SESP|SARH|SEGOV|SEG|SEMAP|SEDESO|SEMOSP|SEPLAN|SIC)\s*\)",
+        person_tail, re.I,
+    )]
+    person_tail = re.sub(r"\(\s*(?:SEMS|SEFIN|SEDUC|SESP|SARH|SEGOV|SEG|SEMAP|SEDESO|SEMOSP|SEPLAN|SIC)\s*\)", " ", person_tail, flags=re.I)
+    person = re.sub(r"\s+", " ", person_tail).strip(" _-.")
+    if len(person.split()) < 2:
+        return None
+    unique_sectors = list(dict.fromkeys(sectors))
+    return str(int(header.group(1))), header.group(2), person, " - ".join(unique_sectors) if unique_sectors else None, observation
+
+
 def available_destination(source: Path, name: str) -> Path | None:
     candidate = source.with_name(name)
     if candidate.name.casefold() == source.name.casefold():
@@ -445,7 +672,7 @@ def duplicate_destination(source: Path, existing: Path, result: Result,
 def run(folder: Path, dry_run: bool = True, limit: int | None = None, report: Path | None = None) -> list[Result]:
     if not folder.is_dir():
         raise NotADirectoryError(folder)
-    files = sorted((p for p in folder.iterdir() if p.is_file() and p.suffix.casefold() in {".pdf", ".doc"}), key=lambda p: p.name.casefold())
+    files = sorted((p for p in folder.iterdir() if p.is_file() and not p.name.startswith("~$") and p.suffix.casefold() in {".pdf", ".doc"}), key=lambda p: p.name.casefold())
     if limit is not None:
         files = files[:limit]
     if not files:
@@ -459,6 +686,14 @@ def run(folder: Path, dry_run: bool = True, limit: int | None = None, report: Pa
         default_report = "portarias_abono_resultados.jsonl"
     elif "afastamento" in folder_type:
         default_report = "portarias_afastamento_resultados.jsonl"
+    elif "comiss" in folder_type:
+        default_report = "portarias_comissao_resultados.jsonl"
+    elif "ferias" in folder_type:
+        default_report = "portarias_ferias_premio_resultados.jsonl"
+    elif "fun" in folder_type and "gratificada" in folder_type:
+        default_report = "portarias_funcao_gratificada_resultados.jsonl"
+    elif "licen" in folder_type:
+        default_report = "portarias_licenca_saude_resultados.jsonl"
     else:
         default_report = "portarias_nomeacao_resultados.jsonl"
     log_path = (report or (ROOT / default_report)).resolve()
