@@ -316,6 +316,16 @@ def analyze(path: Path) -> Result:
             kind="Abono de Permanência", confidence=85,
             status="identificado", suggested=suggested,
         )
+    leave = parse_temporary_leave_filename(path.name)
+    if leave:
+        number, year, person = leave
+        suggested = f"Portaria nº {int(number):03d}-{year} - Afastamento Temporário - {normalize_person(person)}{path.suffix or '.doc'}"
+        return Result(
+            source=path.name, method="nome original (afastamento temporário)",
+            number=number, year=year, person=normalize_person(person),
+            kind="Afastamento Temporário", confidence=85,
+            status="identificado", suggested=suggested,
+        )
     try:
         if path.suffix.casefold() == ".doc":
             text, method = extract_doc(path)
@@ -378,6 +388,22 @@ def parse_abono_filename(filename: str) -> tuple[str, str, str] | None:
     return str(int(header.group(1))), header.group(2), person
 
 
+def parse_temporary_leave_filename(filename: str) -> tuple[str, str, str] | None:
+    """Extrai dados de portarias que autorizam afastamento temporário."""
+    stem = Path(filename).stem
+    header = re.match(r"\s*portaria\s+n[º°o]?\s*(\d{1,5})\s*[-_]\s*(20\d{2})(?!\d)", stem, re.I)
+    if not header:
+        return None
+    tail = stem[header.end():]
+    match = re.search(r"\bautorizar\s+(.+?)\s+a\s+desempenhar\b", fold(tail), re.I)
+    if not match:
+        return None
+    person = re.sub(r"\s+", " ", tail[match.start(1):match.end(1)]).strip(" _-.")
+    if len(person.split()) < 2:
+        return None
+    return str(int(header.group(1))), header.group(2), person
+
+
 def available_destination(source: Path, name: str) -> Path | None:
     candidate = source.with_name(name)
     if candidate.name.casefold() == source.name.casefold():
@@ -431,6 +457,8 @@ def run(folder: Path, dry_run: bool = True, limit: int | None = None, report: Pa
         default_report = "portarias_exoneracao_resultados.jsonl"
     elif "abono" in folder_type:
         default_report = "portarias_abono_resultados.jsonl"
+    elif "afastamento" in folder_type:
+        default_report = "portarias_afastamento_resultados.jsonl"
     else:
         default_report = "portarias_nomeacao_resultados.jsonl"
     log_path = (report or (ROOT / default_report)).resolve()
