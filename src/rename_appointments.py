@@ -305,13 +305,13 @@ def analyze_text(text: str, source: str, method: str) -> Result:
     ))
     has_appointment_verb = bool(re.search(r"\b(?:nomear|nomeia|nomeio)\b", folded))
     result.kind = "Nomeação" if has_appointment_verb and cues >= 2 else None
-    result.confidence = (15 if result.number else 0) + (15 if result.year == "2009" else 0) + \
+    result.confidence = (15 if result.number else 0) + (15 if result.year else 0) + \
                         (15 if result.person else 0) + (15 if result.position else 0) + \
                         (15 if result.sector else 0) + (15 if result.kind else 0) + min(10, cues * 2)
     if result.reason:
         pass
-    elif result.year != "2009":
-        result.reason = "Ano 2009 não confirmado no conteúdo"
+    elif not result.year:
+        result.reason = "Ano da portaria não identificado no conteúdo nem no nome do arquivo"
     elif cues < 2 or not has_appointment_verb:
         result.reason = "Evidências combinadas insuficientes para classificar como nomeação"
     elif not all((result.number, result.person, result.position, result.sector, result.kind)):
@@ -354,6 +354,42 @@ def analyze(path: Path) -> Result:
             source=path.name, method="nome original (exoneração)", number=number,
             year=year, person=normalize_person(person), sector=sector,
             kind="Exoneração", confidence=90 if sector else 80,
+            status="identificado", suggested=suggested,
+        )
+    appointment = parse_appointment_filename(path.name)
+    if appointment:
+        number, year, person, sector = appointment
+        suggested = f"Portaria nº {int(number):03d}-{year} - Nomeação - {normalize_person(person)}"
+        if sector:
+            suggested += f" - {sector}"
+        suggested += path.suffix or ".doc"
+        return Result(
+            source=path.name, method="nome original (nomeação)", number=number,
+            year=year, person=normalize_person(person), sector=sector,
+            kind="Nomeação", confidence=90 if sector else 80,
+            status="identificado", suggested=suggested,
+        )
+    group_appointment = parse_group_appointment_filename(path.name)
+    if group_appointment:
+        # A few one-person files describe only the position in the filename; use the
+        # document text when it contains a complete, unambiguous appointment.
+        if path.suffix.casefold() == ".doc":
+            try:
+                text, method = extract_doc(path)
+                content_result = analyze_text(text, path.name, method)
+                if content_result.status == "identificado" and content_result.person and content_result.position:
+                    return content_result
+            except Exception:
+                pass
+        number, year, description, sector = group_appointment
+        suggested = f"Portaria nº {int(number):03d}-{year} - Nomeação - {description}"
+        if sector:
+            suggested += f" - {sector}"
+        suggested += path.suffix or ".doc"
+        return Result(
+            source=path.name, method="nome original (nomeação coletiva)",
+            number=number, year=year, position=description, sector=sector,
+            kind="Nomeação", confidence=90 if sector else 80,
             status="identificado", suggested=suggested,
         )
     abono = parse_abono_filename(path.name)
@@ -503,6 +539,71 @@ def parse_dismissal_filename(filename: str) -> tuple[str, str, str, str | None] 
     if len(person.split()) < 2 or not re.search(r"[A-Za-zÀ-ÿ]", person):
         return None
     return str(int(header.group(1))), header.group(2), person, sector
+
+
+def parse_appointment_filename(filename: str) -> tuple[str, str, str, str | None] | None:
+    """Lê nomeações antigas cujo nome e setor aparecem no próprio nome do arquivo."""
+    stem = Path(filename).stem
+    header = re.match(r"\s*portaria\s+n[º°o]?\s*(\d{1,5})\s*[-_]\s*(20\d{2})(?!\d)", stem, re.I)
+    if not header:
+        return None
+    tail = stem[header.end():]
+    action = re.match(r"\s*[-_ ]*nomeia\b\s*", fold(tail), re.I)
+    if not action:
+        return None
+    tail = tail[action.end():].strip(" _-")
+    sector_match = re.search(r"\s*\(([^()]*)\)(?:\s+II)?\s*$", tail, re.I)
+    sector = None
+    if sector_match:
+        sector_text = sector_match.group(1).strip()
+        # Preserve historical abbreviations that are no longer in the active sector list.
+        sector = extract_sector(sector_text) or (sector_text.upper() if re.fullmatch(r"[A-Za-z]{2,12}", sector_text) else None)
+        tail = tail[:sector_match.start()].strip(" _-")
+
+    # Individual names occur as Person_Role or Role_Person.
+    pieces = re.split(r"\s*[_]\s*|\s+-\s+", tail, maxsplit=1)
+    role_words = r"(?:prof|professor|pni|pnii|ajud|assist|motorista|superv|coordenador|coorden|diretor|assessor|fisioterapeuta|servid|enfermeir|vigia|zelador)"
+    person = None
+    if len(pieces) == 2:
+        left, right = (re.sub(r"\s+", " ", piece).strip(" _-") for piece in pieces)
+        left_is_role = bool(re.search(rf"\b{role_words}", fold(left)))
+        right_is_role = bool(re.search(rf"\b{role_words}", fold(right)))
+        candidate = right if left_is_role else left if right_is_role else None
+        if candidate:
+            candidate = re.sub(r"^\d+\s*", "", candidate).strip()
+            if len(candidate.split()) >= 2 and re.search(r"[A-Za-zÀ-ÿ]", candidate):
+                person = candidate
+    if not person:
+        return None
+    return str(int(header.group(1))), header.group(2), person, sector
+
+
+def parse_group_appointment_filename(filename: str) -> tuple[str, str, str, str | None] | None:
+    """Lê nomeações coletivas que listam quantidade/cargo, mas não o nome das pessoas."""
+    stem = Path(filename).stem
+    header = re.match(r"\s*portaria\s+n[º°o]?\s*(\d{1,5})\s*[-_]\s*(20\d{2})(?!\d)", stem, re.I)
+    if not header:
+        return None
+    tail = stem[header.end():]
+    action = re.match(r"\s*[-_ ]*nomeia\b\s*", fold(tail), re.I)
+    if not action:
+        return None
+    tail = tail[action.end():].strip(" _-")
+    sector_match = re.search(r"\s*\(([^()]*)\)(?:\s+II)?\s*$", tail, re.I)
+    sector = None
+    if sector_match:
+        sector_text = sector_match.group(1).strip()
+        sector = extract_sector(sector_text) or (sector_text.upper() if re.fullmatch(r"[A-Za-z]{2,12}", sector_text) else None)
+        tail = tail[:sector_match.start()].strip(" _-")
+    description = re.sub(r"\s+", " ", tail.replace("_", " ")).strip(" _-")
+    group_role = re.sub(r"\s+", " ", re.sub(r"^\d{1,2}\s*", "", fold(description))).strip(" -")
+    if not re.fullmatch(
+        r"(?:prof(?:essores?)?\s+pn\s*i{1,2}(?:\s+(?:geograf|historia|ciencias|ingles|matematica|portugues|ed fisica))?|"
+        r"ajud\s+serv\s+gerais(?:\s*-\s*deficientes)?|aux\s+enfermagem|dentistas?|pni\s*-\s*deficientes)",
+        group_role,
+    ):
+        return None
+    return str(int(header.group(1))), header.group(2), description, sector
 
 
 def parse_abono_filename(filename: str) -> tuple[str, str, str] | None:
