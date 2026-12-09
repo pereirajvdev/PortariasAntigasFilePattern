@@ -857,7 +857,7 @@ def parse_relocation_filename(filename: str) -> tuple[str, str, str, str | None]
 def parse_varied_filename(filename: str) -> tuple[str, str, str, str] | None:
     """Padroniza os atos diversos cujo tipo e descrição constam no nome original."""
     stem = Path(filename).stem
-    header = re.match(r"\s*portaria\s+n[º°o]?\s*(\d{1,5})\s*[-_]\s*(20\d{2})(?!\d)", stem, re.I)
+    header = re.match(r"\s*portaria\s+n[º°o]?\s*(\d{1,5})(?:\s*[-_]\s*|\s+)(20\d{2})(?!\d)", stem, re.I)
     if not header:
         return None
     tail = stem[header.end():].strip(" _-.")
@@ -868,13 +868,32 @@ def parse_varied_filename(filename: str) -> tuple[str, str, str, str] | None:
         kind = "Abono de Permanência" if canonical.group(1).startswith("abono") else "Afastamento Temporário"
         return str(int(header.group(1))), header.group(2), kind, normalize_person(description)
     actions = (
+        (r"concede\s+afast\s+temporario", "Afastamento Temporário"),
+        (r"interrompe\s+afast\s+temporario", "Interrupção de Afastamento Temporário"),
+        (r"licenca\s+ativ(?:idade)?\s+politica", "Licença para Atividade Política"),
+        (r"licenca\s+acid\s+trabalho", "Licença por Acidente de Trabalho"),
+        (r"licenca\s+adocao", "Licença Adoção"),
+        (r"aposenta\s+idade", "Aposentadoria por Idade"),
+        (r"aposenta\s+compulsoria", "Aposentadoria Compulsória"),
+        (r"aposenta\s+invalidez", "Aposentadoria por Invalidez"),
+        (r"advertencia", "Advertência"),
+        (r"(?:distituir|destituir)", "Destituição"),
+        (r"substituicao", "Substituição"),
+        (r"averba\s+tempo\s+servico\s+militar", "Averbação de Tempo de Serviço Militar"),
+        (r"(?:exonerar|exonera|exoenra)", "Exoneração"),
+        (r"determinacao\s+reenquadramento", "Determinação de Reenquadramento"),
+        (r"suspensao\s+convertida\s+em\s+multa", "Suspensão Convertida em Multa"),
+        (r"suspensao\s+e\s+ressarcimento", "Suspensão e Ressarcimento"),
+        (r"suspessao\s+dos\s+efeitos", "Suspensão dos Efeitos"),
+        (r"designa", "Designação"),
+        (r"prorroga", "Prorrogação"),
         (r"interrompe\s+licenca\s+sem\s+remuneracao", "Interrupção de Licença sem Remuneração"),
         (r"licenca\s+por\s+acidente\s+de\s+trabalho", "Licença por Acidente de Trabalho"),
         (r"licenca\s+acidente\s+de\s+trabalho", "Licença por Acidente de Trabalho"),
         (r"licenca\s+sem\s+remuneracao", "Licença sem Remuneração"),
         (r"licenca\s+gestacao", "Licença Gestação"),
         (r"licenca\s+remunerada", "Licença Remunerada"),
-        (r"tornar\s+sem\s+efeito", "Tornar sem Efeito"),
+        (r"torn(?:a|ar)\s+sem\s+efeito", "Tornar sem Efeito"),
         (r"declara\s+vago", "Declaração de Vacância"),
         (r"concede\s+apostilamento", "Apostilamento"),
         (r"reenquadra", "Reenquadramento"),
@@ -897,20 +916,22 @@ def parse_varied_filename(filename: str) -> tuple[str, str, str, str] | None:
         description = tail[action.end():].strip(" _-.")
         description = re.sub(r"\s+doc$", "", description, flags=re.I).strip(" _-.")
         description = re.sub(r"[_\s]+", " ", description).strip()
+        description = re.sub(r"\s+modelo$", "", description, flags=re.I).strip(" _-.")
         if description:
             sector_map = {
                 "sems": "SEMS", "sefin": "SEFIN", "seduc": "SEDUC", "sesp": "SESP",
                 "sarh": "SARH", "seg": "SEGOV", "segov": "SEGOV", "semap": "SEMAP",
                 "sedeso": "SEDESO", "semosp": "SEMOSP", "seplan": "SEPLAN", "semci": "SEMCI",
                 "sic": "SIC", "secom": "SECOM", "seltc": "SELTC", "sema": "SEMA",
+                "semma": "SEMMA", "semascad": "SEMASCAD", "semear": "SEMEAR", "sedes": "SEDES",
             }
             found_sectors = list(dict.fromkeys(
                 sector_map[code.casefold()] for code in re.findall(
-                    r"\b(SEMS|SEFIN|SEDUC|SESP|SARH|SEGOV|SEG|SEMAP|SEDESO|SEMOSP|SEPLAN|SEMCI|SIC|SECOM|SELTC|SEMA)\b",
+                    r"\b(SEMS|SEFIN|SEDUC|SESP|SARH|SEGOV|SEG|SEMAP|SEDESO|SEMOSP|SEPLAN|SEMCI|SIC|SECOM|SELTC|SEMA|SEMMA|SEMASCAD|SEMEAR|SEDES)\b",
                     fold(description), re.I,
                 )
             ))
-            sector_suffix = r"(?:\s*[-_()]?\s*(?:SEMS|SEFIN|SEDUC|SESP|SARH|SEGOV|SEG|SEMAP|SEDESO|SEMOSP|SEPLAN|SEMCI|SIC|SECOM|SELTC|SEMA)\s*[-_()]*)+$"
+            sector_suffix = r"(?:\s*[-_()]?\s*(?:SEMS|SEFIN|SEDUC|SESP|SARH|SEGOV|SEG|SEMAP|SEDESO|SEMOSP|SEPLAN|SEMCI|SIC|SECOM|SELTC|SEMA|SEMMA|SEMASCAD|SEMEAR|SEDES)\s*[-_()]*)+$"
             description = re.sub(sector_suffix, "", description, flags=re.I).strip(" _-.")
             if kind == "Demissão":
                 description = re.sub(r"^a\s+pedido\s*[_\s-]*", "", description, flags=re.I)
