@@ -666,6 +666,21 @@ def parse_vacation_premium_filename(filename: str) -> tuple[str, str, str, str, 
         return None
     tail = stem[header.end():]
     folded = fold(tail)
+    # Formato histórico de 2008: "CONCEDE FÉRIAS PRÊMIO EM DESCANSO - Pessoa (Setor)".
+    conceded_rest = re.search(
+        r"\bconcede\s+ferias\s+premio\s+em\s+descanso\s*[-_:]*\s*(.+)$",
+        folded, re.I,
+    )
+    if conceded_rest:
+        person = tail[conceded_rest.start(1):conceded_rest.end(1)].strip(" _-.")
+        sector_match = re.search(r"\(([^()]*)\)\s*$", person)
+        sector = None
+        if sector_match:
+            sector_text = sector_match.group(1).strip()
+            sector = extract_sector(sector_text) or (sector_text.upper() if re.fullmatch(r"[A-Za-z]{2,12}", sector_text) else None)
+            person = person[:sector_match.start()].strip(" _-.")
+        if len(person.split()) >= 2:
+            return str(int(header.group(1))), header.group(2), "Descanso de Férias-Prêmio", person, sector
     # Padrão já normalizado: Férias-Prêmio - Pessoa - Conversão/Interrupção.
     canonical = re.search(
         r"ferias[- ]premio\s*-\s*(.+?)(?:\s*-\s*(sems|seduc|sesp|sefin))?\s*-\s*(conversao|interrupcao|descanso)(?:\s*-\s*(sems|seduc|sesp|sefin))?\s*$",
