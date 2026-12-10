@@ -472,7 +472,7 @@ def build_content_suggestion(result: Result, extension: str) -> str | None:
     parts = [f"Portaria nº {int(result.number):03d}-{result.year}", result.kind,
              format_name_sector_observation(details, result.sector, result.position)]
     if result.period:
-        parts.append(result.period)
+        parts.append(normalize_person(result.period))
     safe = re.sub(r'[<>:"/\\|?*]', "", " - ".join(parts)).rstrip(" .")
     return safe + (extension if extension.startswith(".") else f".{extension}")
 

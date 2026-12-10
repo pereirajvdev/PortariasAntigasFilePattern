@@ -137,6 +137,7 @@ def build_filename(number: str, year: str, kind: str, person: str, sector: str,
     name = f"Portaria nº {normalized_number}-{year} - {kind} - {format_name_sector_observation(person, sector)}"
     if period:
         # O separador / não é permitido em nomes de arquivo do Windows.
+        period = normalize_person(period)
         period = re.sub(r"(?<=\d)/(?=\d)", ".", period)
         name += f" - {period}"
     if contract:
