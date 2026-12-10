@@ -14,9 +14,9 @@ from datetime import date
 from pathlib import Path
 
 try:
-    from .naming import build_filename, extract_sector, fold, normalize_person, parse_standard_filename
+    from .naming import build_filename, extract_sector, fold, format_name_sector_observation, normalize_person, parse_standard_filename
 except ImportError:
-    from naming import build_filename, extract_sector, fold, normalize_person, parse_standard_filename
+    from naming import build_filename, extract_sector, fold, format_name_sector_observation, normalize_person, parse_standard_filename
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -469,11 +469,8 @@ def build_content_suggestion(result: Result, extension: str) -> str | None:
     details = result.person or result.description
     if not details:
         return None
-    parts = [f"Portaria nº {int(result.number):03d}-{result.year}", result.kind, details]
-    if result.sector:
-        parts.append(result.sector.upper())
-    if result.position:
-        parts.append(result.position)
+    parts = [f"Portaria nº {int(result.number):03d}-{result.year}", result.kind,
+             format_name_sector_observation(details, result.sector, result.position)]
     if result.period:
         parts.append(result.period)
     safe = re.sub(r'[<>:"/\\|?*]', "", " - ".join(parts)).rstrip(" .")

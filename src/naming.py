@@ -43,25 +43,45 @@ def fold(text: str) -> str:
 
 
 def normalize_person(name: str) -> str:
-    # Nomes legados podem anexar o cargo com underscore ou hífen. Separe o
-    # cargo do nome e expanda as abreviações conhecidas.
     name = re.sub(r"\s*_\s*", " - ", name)
-    assistant_coord = re.search(
-        r"\s+-\s+(?:assis\s+coord|assistente\s+de\s+coordena[cç][aã]o)\s*$",
-        name,
-        re.IGNORECASE,
-    )
-    if assistant_coord:
-        name = name[:assistant_coord.start()] + " - Secretaria - Assistente de Coordenação"
-    else:
-        coordinator_service = re.search(
-            r"\s+-\s+coordenado(?:r)?\s+de\s+servi[cç]o\s*$", name, re.IGNORECASE
-        )
-        if coordinator_service:
-            name = name[:coordinator_service.start()] + " - Secretaria - Coordenador de Serviço"
+    name = re.sub(r"\(([^()]*)\)", r" - \1 - ", name)
+    name = re.sub(r"\s*-\s*", " - ", name)
+    name = re.sub(r"(?:\s+-\s+)+", " - ", name).strip(" -")
     words = re.sub(r"\s+", " ", name).strip().casefold().title().split()
     return " ".join(word.casefold() if word.casefold() in NAME_PARTICLES else word for word in words)
 
+
+def split_person_observation(value: str) -> tuple[str, str | None]:
+    parts = [part.strip() for part in normalize_person(value).split(" - ") if part.strip()]
+    if not parts:
+        return "", None
+    return parts[0], " - ".join(parts[1:]) or None
+
+
+def format_name_sector_observation(person: str, sector: str | None,
+                                   observation: str | None = None) -> str:
+    name, embedded_observation = split_person_observation(person)
+    raw_observations = [embedded_observation, observation]
+    observations = []
+    embedded_sector = None
+    for value in raw_observations:
+        if not value:
+            continue
+        for part in re.split(r"\s*[_()]\s*|\s+-\s+", value):
+            part = part.strip()
+            if not part:
+                continue
+            recognized = normalize_sector(part)
+            if recognized and not embedded_sector:
+                embedded_sector = recognized
+            elif not recognized:
+                observations.append(part)
+    canonical_sector = normalize_sector(sector) if sector else embedded_sector
+    pieces = [name]
+    if canonical_sector:
+        pieces.append(canonical_sector)
+    pieces.extend(observations)
+    return " - ".join(pieces)
 
 def normalize_sector(value: str) -> str | None:
     key = fold(value).strip().strip(" .-")
@@ -114,7 +134,7 @@ def build_filename(number: str, year: str, kind: str, person: str, sector: str,
                    period: str | None = None, contract: bool = False,
                    extension: str = ".pdf", copy_number: int | None = None) -> str:
     normalized_number = f"{int(number):03d}"
-    name = f"Portaria nº {normalized_number}-{year} - {kind} - {normalize_person(person)} - {sector.upper()}"
+    name = f"Portaria nº {normalized_number}-{year} - {kind} - {format_name_sector_observation(person, sector)}"
     if period:
         # O separador / não é permitido em nomes de arquivo do Windows.
         period = re.sub(r"(?<=\d)/(?=\d)", ".", period)
