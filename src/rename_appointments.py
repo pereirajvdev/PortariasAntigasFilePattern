@@ -32,7 +32,9 @@ class Result:
     year: str | None = None
     signed_date: str | None = None
     person: str | None = None
+    people: list[str] = field(default_factory=list)
     position: str | None = None
+    description: str | None = None
     agency: str | None = None
     sector: str | None = None
     kind: str | None = None
@@ -40,10 +42,14 @@ class Result:
     contract: bool = False
     copy_number: int | None = None
     confidence: int = 0
+    confidence_label: str = "Baixa"
     status: str = "revisar"
     suggested: str | None = None
     reason: str = ""
     warnings: list[str] = field(default_factory=list)
+    evidence: list[dict] = field(default_factory=list)
+    related_acts: list[str] = field(default_factory=list)
+    divergences: list[str] = field(default_factory=list)
 
 
 def normalize_text(text: str) -> str:
@@ -73,10 +79,12 @@ def extract_pdf(path: Path) -> tuple[str, str]:
             raise ValueError("PDF protegido por senha")
         if not pdf.page_count:
             return "", "PDF vazio"
-        for page in pdf:
+        for page_number, page in enumerate(pdf, start=1):
             direct = page.get_text("text").strip()
-            if len(direct) >= 80:
-                chunks.append(direct)
+            word_count = len(re.findall(r"[A-Za-zÀ-ÿ]{3,}", direct))
+            damaged = direct.count("\ufffd") + direct.count("\x00")
+            if len(direct) >= 80 and word_count >= 6 and damaged <= max(2, len(direct) // 100):
+                chunks.append(f"\f[PAGE {page_number}]\n{direct}")
                 methods.add("texto PDF")
                 continue
             configure_tesseract()
@@ -93,7 +101,7 @@ def extract_pdf(path: Path) -> tuple[str, str]:
                 )
                 if proc.returncode:
                     raise RuntimeError(proc.stderr.strip() or "Falha no Tesseract")
-                chunks.append(proc.stdout)
+                chunks.append(f"\f[PAGE {page_number}]\n{proc.stdout}")
                 methods.add("Tesseract OCR")
     method = " + ".join(sorted(methods))
     return "\n".join(chunks), method
@@ -189,6 +197,7 @@ def extract_number_year(text: str) -> tuple[str | None, str | None]:
 
 def extract_date(text: str) -> str | None:
     normalized = fold(text)
+    _, document_year = extract_number_year(text)
     months = "janeiro fevereiro marco abril maio junho julho agosto setembro outubro novembro dezembro".split()
     # Datas efetivas podem aparecer antes da assinatura; prioriza o fecho do ato.
     closing = re.search(r"\b(?:dado e passado|assinado|lavrado)\b(.{0,350})", normalized)
@@ -214,7 +223,8 @@ def extract_date(text: str) -> str | None:
     if signature:
         day = int(signature[1]) if signature[1].isdigit() else day_words[signature[1]]
         try:
-            return date(2009, months.index(signature[2]) + 1, day).isoformat()
+            if document_year:
+                return date(int(document_year), months.index(signature[2]) + 1, day).isoformat()
         except ValueError:
             return None
     return None
@@ -281,6 +291,314 @@ def extract_agency(text: str) -> str | None:
     return "Procuradoria Geral do Município" if match else None
 
 
+def operative_text(text: str) -> str:
+    resolve = re.search(r"\bresolve\b\s*:?", text, re.I)
+    body = text[resolve.end():] if resolve else text
+    closing = re.search(r"\b(?:dado e passado|assinado|lavrado)\b", body, re.I)
+    return body[:closing.start()] if closing else body
+
+
+def classify_act(text: str) -> tuple[str | None, re.Match | None]:
+    folded = fold(text)
+    rules = (
+        (r"\b(?:comissao|comissoes)\b", "Comissão"),
+        (r"\b(?:tornar|torna)\s+sem\s+efeito\b", "Tornar sem Efeito"),
+        (r"\bretific(?:a|ar|acao)\w*\b", "Retificação"),
+        (r"\brevog(?:a|ar|acao)\w*\b", "Revogação"),
+        (r"\bsubstitu(?:i|ir|icao|indo)\w*\b", "Substituição"),
+        (r"\brelot(?:a|ar|acao)\w*\b", "Relotação"),
+        (r"\bexoner(?:a|ar|acao)\w*\b", "Exoneração"),
+        (r"\bdemit(?:e|ir|ido|ida|iu|issao)\w*\b", "Demissão"),
+        (r"\baposent(?:a|ar|adoria|ado|ada)\w*\b", "Aposentadoria"),
+        (r"\bferias\s*[- ]\s*premio\b", "Férias-Prêmio"),
+        (r"\blicenca\b.{0,50}\b(?:gestacao|gravidez)\b", "Licença Gestação"),
+        (r"\blicenca\b.{0,50}\badocao\b", "Licença Adoção"),
+        (r"\blicenca\b.{0,80}\b(?:atividade|ativ)\s+politica\b", "Licença para Atividade Política"),
+        (r"\blicenca\b.{0,80}\bacidente\s+de\s+trabalho\b", "Licença por Acidente de Trabalho"),
+        (r"\blicenca\b.{0,80}\b(?:doenca\s+na\s+familia|familia)\b", "Licença Doença Família"),
+        (r"\blicenca\b.{0,60}\bsem\s+remuneracao\b", "Licença sem Remuneração"),
+        (r"\blicenca\b", "Licença Saúde"),
+        (r"\bdesign(?:a|ar|ado|ada|acao)\w*\b", "Designação"),
+        (r"\bnome(?:a|ar|acao|ado|ada)\w*\b", "Nomeação"),
+        (r"\bdeclara(?:r|cao)\w*\b.{0,60}\bvag[oa]\b", "Declaração de Vacância"),
+        (r"\bpensao\b", "Pensão"),
+        (r"\babono\s+(?:de\s+)?permanencia\b", "Abono de Permanência"),
+        (r"\bfuncao\s+gratificada\b", "Função Gratificada"),
+        (r"\bdisponibiliz\w*\b", "Disponibilização"),
+        (r"\breintegr\w*\b", "Reintegração"),
+        (r"\breadapt\w*\b", "Readaptação"),
+        (r"\breenquadr\w*\b", "Reenquadramento"),
+        (r"\bapostil\w*\b", "Apostilamento"),
+        (r"\baverb\w*\b", "Averbação"),
+        (r"\bprorrog\w*\b", "Prorrogação"),
+        (r"\badvertencia\b", "Advertência"),
+        (r"\brepreensao\b", "Repreensão"),
+        (r"\bsuspensao\s+convertida\s+em\s+multa\b", "Suspensão Convertida em Multa"),
+        (r"\bsuspensao\s+e\s+ressarcimento\b", "Suspensão e Ressarcimento"),
+        (r"\bsuspensao\s+dos\s+efeitos\b", "Suspensão dos Efeitos"),
+        (r"\bsuspensao\b", "Suspensão"),
+    )
+    for pattern, kind in rules:
+        match = re.search(pattern, folded, re.I)
+        if not match:
+            continue
+        context = folded[match.start():match.start() + 180]
+        if kind == "Aposentadoria":
+            if "compulsoria" in context:
+                kind = "Aposentadoria Compulsória"
+            elif "invalidez" in context:
+                kind = "Aposentadoria por Invalidez"
+            elif "idade" in context:
+                kind = "Aposentadoria por Idade"
+        elif kind == "Férias-Prêmio":
+            context = folded[max(0, match.start() - 80):match.start() + 120]
+            if "convers" in context:
+                kind = "Conversão de Férias-Prêmio"
+            elif "interromp" in context:
+                kind = "Interrupção de Férias-Prêmio"
+            elif "descanso" in context:
+                kind = "Descanso de Férias-Prêmio"
+        return kind, match
+    return None, None
+
+
+def extract_people_from_operative(text: str) -> list[tuple[str, re.Match]]:
+    token = r"[A-ZÀ-ÖØ-Þ][A-ZÀ-ÖØ-Þa-zà-ÿ'’.-]*"
+    particle = r"(?:de|da|do|das|dos|e|d['’])"
+    name = rf"{token}(?:\s+(?:{particle}\s+)?{token}){{1,8}}"
+    pattern = re.compile(
+        rf"\b(?:sr\.?|sra\.?|senhor|senhora)\s+({name})"
+        rf"(?=\s*(?:,|;|\.|\r|\n)|\s+(?:matr[ií]cula|ocupante|lotad[oa]|servidor|no\s+cargo))",
+        re.I,
+    )
+    found: list[tuple[str, re.Match]] = []
+    seen: set[str] = set()
+    for match in pattern.finditer(text):
+        value = re.sub(r"\s+", " ", match.group(1)).strip(" ,;.")
+        key = fold(value)
+        if key not in seen and len(value.split()) >= 2:
+            seen.add(key)
+            found.append((value, match))
+    servant_pattern = re.compile(
+        rf"\bservidor(?:a)?\s+({name})(?=\s*,\s*(?:matr[ií]cula|ocupante\s+do\s+cargo)|\s+matr[ií]cula)",
+        re.I,
+    )
+    for match in servant_pattern.finditer(text):
+        value = re.sub(r"\s+", " ", match.group(1)).strip(" ,;.")
+        if fold(value).startswith(("ocupante ", "lotado ", "lotada ", "do cargo ", "no cargo ")):
+            continue
+        key = fold(value)
+        if key not in seen and len(value.split()) >= 2:
+            seen.add(key)
+            found.append((value, match))
+    if re.search(r"\bcandidato(?:s)?\s+abaixo\b", fold(text)):
+        row_pattern = re.compile(
+            rf"^\s*\d{{1,3}}\s*[^\w\r\n]{{0,3}}\s*({name})\s*[-–—]\s*\d{{1,3}}\s*[ºª°]?",
+            re.I | re.M,
+        )
+        for match in row_pattern.finditer(text.replace("\r", "\n")):
+            value = re.sub(r"\s+", " ", match.group(1)).strip(" ,;.")
+            key = fold(value)
+            if key not in seen and len(value.split()) >= 2:
+                seen.add(key)
+                found.append((value, match))
+    return found
+
+
+def extract_position_from_operative(text: str) -> tuple[str | None, re.Match | None]:
+    text = text.replace("\r", "\n")
+    pattern = re.compile(
+        r"\b(?:ocupante\s+do\s+cargo(?:\s+de)?|cargo(?:\s+comissionado)?(?:\s+de)?|"
+        r"no\s+cargo(?:\s+comissionado)?(?:\s+de)?|para\s+exercer\s+o\s+cargo(?:\s+de)?|"
+        r"fun[cç][aã]o(?:\s+gratificada)?(?:\s+de)?)\s+([^,.;\n]+?)"
+        r"(?=\s+(?:a|o)\s+(?:sr\.?|sra\.?|senhor|senhora)\b|,|;|\.|\n)",
+        re.I,
+    )
+    match = pattern.search(text)
+    if not match:
+        return None, None
+    return clean_position(re.sub(r"\s+", " ", match.group(1)).strip(" -,:.")), match
+
+
+def text_evidence(text: str, label: str, value: str | None, method: str,
+                  match: re.Match | None = None) -> dict | None:
+    if not value:
+        return None
+    start = match.start() if match else -1
+    end = match.end() if match else -1
+    if start < 0:
+        index = text.casefold().find(value.casefold())
+        if index >= 0:
+            start, end = index, index + len(value)
+    if start < 0 and label in {"Tipo do ato", "Descrição do ato"}:
+        resolve = re.search(r"\bresolve\b", text, re.I)
+        start = resolve.start() if resolve else 0
+        end = min(len(text), start + 180)
+    if start < 0 and label == "Data":
+        closing = list(re.finditer(r"\b(?:dado e passado|assinado|lavrado)\b", text, re.I))
+        if closing:
+            start = closing[-1].start()
+            end = min(len(text), start + 220)
+    if start < 0:
+        return {"campo": label, "valor": value, "trecho": None, "pagina": None, "metodo": method}
+    page = text[:start].count("\f") + 1 if "\f" in text else None
+    excerpt = re.sub(r"\s+", " ", text[max(0, start - 70):min(len(text), end + 90)]).strip()
+    return {"campo": label, "valor": value, "trecho": excerpt, "pagina": page, "metodo": method}
+
+
+def classify_period(text: str) -> str | None:
+    folded = fold(text)
+    match = re.search(r"\bpor\s+(?:um\s+)?periodo\s+de\s+([^,.;]{1,90})", folded, re.I)
+    if not match:
+        return None
+    return re.sub(r"\s+", " ", match.group(1)).strip()
+
+
+def extract_related_acts(text: str, main_number: str | None, main_year: str | None) -> list[str]:
+    acts = []
+    for match in re.finditer(r"\bportaria\s*(?:n[º°.]?\s*)?(\d{1,5})\s*[-/_ ]\s*(20\d{2})", text, re.I):
+        item = f"{int(match.group(1))}-{match.group(2)}"
+        if item != f"{main_number}-{main_year}" and item not in acts:
+            acts.append(item)
+    return acts
+
+
+def build_content_suggestion(result: Result, extension: str) -> str | None:
+    if not result.number or not result.year or not result.kind:
+        return None
+    details = result.person or result.description
+    if not details:
+        return None
+    parts = [f"Portaria nº {int(result.number):03d}-{result.year}", result.kind, details]
+    if result.position:
+        parts.append(result.position)
+    if result.period:
+        parts.append(result.period)
+    if result.sector:
+        parts.append(result.sector.upper())
+    safe = re.sub(r'[<>:"/\\|?*]', "", " - ".join(parts)).rstrip(" .")
+    return safe + (extension if extension.startswith(".") else f".{extension}")
+
+
+def clean_filename_person(value: str | None) -> str | None:
+    if not value:
+        return None
+    candidate = re.sub(r"\([^)]*\)", " ", value)
+    candidate = candidate.split("_")[0]
+    candidate = candidate.split(" - ", 1)[0]
+    candidate = re.sub(r"\s+", " ", candidate).strip(" _-.")
+    return candidate if len(candidate.split()) >= 2 else None
+
+
+def names_equivalent(first: str, second: str) -> bool:
+    particles = {"de", "da", "do", "das", "dos", "e", "d"}
+    a = re.findall(r"[a-z]+", fold(first))
+    b = re.findall(r"[a-z]+", fold(second))
+    i = j = 0
+    while i < len(a) and j < len(b):
+        left, right = a[i], b[j]
+        if left == right or (len(left) <= 2 and left not in particles and right.startswith(left)) or \
+                (len(right) <= 2 and right not in particles and left.startswith(right)):
+            i += 1
+            j += 1
+        elif left in particles:
+            i += 1
+        elif right in particles:
+            j += 1
+        else:
+            return False
+    return all(token in particles for token in a[i:]) and all(token in particles for token in b[j:])
+
+
+def kinds_equivalent(first: str, second: str) -> bool:
+    a, b = fold(first), fold(second)
+    vacation = lambda value: "ferias" in value and "premio" in value
+    if vacation(a) and vacation(b) and ("descanso" in a or "descanso" in b):
+        return True
+    return a == b
+
+
+def analyze_document_text(text: str, source: str, method: str) -> Result:
+    result = Result(source=source, method=method)
+    clean_text = re.sub(r"[\x00\x03\x04\u00ad]", " ", text)
+    result.number, result.year = extract_number_year(clean_text)
+    result.signed_date = extract_date(clean_text)
+    result.period = classify_period(clean_text)
+    operative = operative_text(clean_text)
+    result.kind, kind_match = classify_act(operative or clean_text)
+    people = extract_people_from_operative(operative)
+    result.people = [format_person(name) for name, _ in people]
+    if len(result.people) == 1:
+        result.person = result.people[0]
+    elif len(result.people) > 1:
+        result.description = f"{len(result.people)} pessoas envolvidas"
+    if result.kind in {"Comissão", "Tornar sem Efeito", "Retificação", "Revogação", "Declaração de Vacância", "Substituição"}:
+        result.person = None
+        result.description = None
+    result.position, position_match = extract_position_from_operative(operative)
+    result.agency = extract_agency(clean_text)
+    result.sector = extract_sector(operative) or extract_sector(clean_text)
+    result.related_acts = extract_related_acts(clean_text, result.number, result.year)
+
+    if not result.person and not result.description:
+        description_allowed = result.kind in {
+            "Comissão", "Tornar sem Efeito", "Retificação", "Revogação",
+            "Declaração de Vacância", "Substituição", "Averbação", "Apostilamento",
+        } or bool(re.search(r"\b\d+\s+(?:servidores?|pessoas|membros|cargos?)\b", fold(operative)))
+        ementa = re.search(r"\bementa\s*[:\-]\s*([^\r\n]{8,180})", clean_text, re.I)
+        if ementa and description_allowed:
+            result.description = re.sub(r"\s+", " ", ementa.group(1)).strip(" .;:-")
+        elif description_allowed and result.kind and operative:
+            article = re.search(r"\bart\.?\s*1[º°o]?\s*[-:]?\s*(.{15,180})", operative, re.I)
+            clause = article.group(1) if article else re.sub(r"\s+", " ", operative).strip()
+            result.description = re.sub(r"\s+", " ", clause).strip(" .;:-")[:140] or None
+
+    header = re.search(r"\bportaria\s*(?:n[. ]?[º°ªo.]?\s*)?(\d{1,5})\s*[/_-]\s*(20\d{2})\b", clean_text, re.I)
+    if header:
+        result.evidence.append(text_evidence(text, "Número e ano", f"{int(header.group(1))}-{header.group(2)}", method, header))
+    for label, value, match in (
+        ("Tipo do ato", result.kind, None),
+        ("Pessoa", result.person, None),
+        ("Cargo/função", result.position, None),
+        ("Setor/órgão", result.sector, None),
+        ("Período", result.period, None),
+        ("Data", result.signed_date, None),
+        ("Descrição do ato", result.description, None),
+    ):
+        item = text_evidence(text, label, value, method, match)
+        if item:
+            result.evidence.append(item)
+    for act in result.related_acts:
+        item = text_evidence(text, "Ato relacionado", act, method)
+        if item:
+            result.evidence.append(item)
+
+    if not result.number or not result.year:
+        result.reason = "Número ou ano não identificado com segurança no conteúdo"
+    elif not result.kind:
+        result.reason = "Natureza do ato não identificada no conteúdo"
+    elif not (result.person or result.description):
+        result.reason = "Pessoa destinatária ou descrição do objeto não identificada"
+    elif "Tesseract OCR" in method and len(normalize_text(clean_text)) < 180:
+        result.reason = "Texto OCR curto; confirme número, pessoas e finalidade do ato"
+
+    result.suggested = build_content_suggestion(result, Path(source).suffix or ".pdf")
+
+    result.confidence = 100 if result.suggested else 30
+    if result.reason:
+        result.confidence_label = "Baixa"
+        result.status = "não identificado" if not result.kind else "revisar"
+    elif "fluxo Word" in method or "Tesseract OCR" in method:
+        result.confidence = 65
+        result.confidence_label = "Média"
+        result.status = "revisar"
+        result.reason = "Extração alternativa ou OCR requer conferência das evidências"
+    else:
+        result.confidence_label = "Alta"
+        result.status = "aprovado"
+    return result
+
+
 def analyze_text(text: str, source: str, method: str) -> Result:
     result = Result(source=source, method=method)
     normalized = normalize_text(text)
@@ -326,7 +644,7 @@ def analyze_text(text: str, source: str, method: str) -> Result:
     return result
 
 
-def analyze(path: Path) -> Result:
+def analyze_from_filename(path: Path) -> Result:
     standard = parse_standard_filename(path.name)
     if standard:
         suggested = build_filename(
@@ -371,16 +689,6 @@ def analyze(path: Path) -> Result:
         )
     group_appointment = parse_group_appointment_filename(path.name)
     if group_appointment:
-        # A few one-person files describe only the position in the filename; use the
-        # document text when it contains a complete, unambiguous appointment.
-        if path.suffix.casefold() == ".doc":
-            try:
-                text, method = extract_doc(path)
-                content_result = analyze_text(text, path.name, method)
-                if content_result.status == "identificado" and content_result.person and content_result.position:
-                    return content_result
-            except Exception:
-                pass
         number, year, description, sector = group_appointment
         suggested = f"Portaria nº {int(number):03d}-{year} - Nomeação - {description}"
         if sector:
@@ -497,16 +805,117 @@ def analyze(path: Path) -> Result:
             number=number, year=year, kind=kind, person=description or None,
             confidence=85, status="identificado", suggested=suggested,
         )
+    return Result(source=path.name, method="nome original (referência)",
+                  status="não identificado", reason="Nenhum padrão de referência reconhecido no nome")
+
+
+def analyze(path: Path) -> Result:
     try:
         if path.suffix.casefold() == ".doc":
             text, method = extract_doc(path)
         else:
             text, method = extract_pdf(path)
-        return analyze_text(text, path.name, method)
     except Exception as exc:
-        result = Result(source=path.name)
-        result.reason = str(exc)
-        return result
+        reference = analyze_from_filename(path)
+        reference.status = "revisar" if reference.suggested else "não identificado"
+        reference.confidence = min(reference.confidence, 35)
+        reference.confidence_label = "Baixa"
+        reference.reason = f"Falha ao extrair o conteúdo; proposta baseada no nome original: {exc}"
+        reference.warnings.append("O nome original não foi tratado como evidência do conteúdo")
+        reference.evidence.append({"campo": "Referência", "valor": path.name, "trecho": path.name,
+                                   "pagina": None, "metodo": "nome original (somente referência)"})
+        return reference
+
+    result = analyze_document_text(text, path.name, method)
+    reference = analyze_from_filename(path)
+    filename_fallback = False
+    for field_name, label in (
+        ("number", "Número"), ("year", "Ano"), ("kind", "Tipo do ato"),
+        ("person", "Pessoa"), ("position", "Cargo/função"),
+        ("sector", "Setor/órgão"), ("period", "Período"),
+    ):
+        if not getattr(result, field_name) and getattr(reference, field_name):
+            value = getattr(reference, field_name)
+            setattr(result, field_name, value)
+            result.evidence.append({"campo": label, "valor": value, "trecho": path.name,
+                                   "pagina": None, "metodo": "nome original (somente referência)"})
+            filename_fallback = True
+    if not result.person and not result.description and reference.person and reference.kind in {"Comissão", "Tornar sem Efeito", "Retificação", "Revogação"}:
+        result.description = reference.person
+        result.evidence.append({"campo": "Descrição do ato", "valor": reference.person,
+                                "trecho": path.name, "pagina": None,
+                                "metodo": "nome original (somente referência)"})
+        filename_fallback = True
+    if filename_fallback:
+        result.reason = result.reason or "Um ou mais campos foram complementados pelo nome original; requer conferência"
+        result.status = "revisar"
+        result.confidence = min(result.confidence, 35)
+        result.confidence_label = "Baixa"
+        result.suggested = build_content_suggestion(result, path.suffix or ".pdf")
+    source_header = re.match(
+        r"\s*portaria\s+n[º°o.]?\s*(\d{1,5})\s*[-_/ ]\s*(20\d{2})(?!\d)",
+        path.stem, re.I,
+    )
+    filename_number = reference.number or (str(int(source_header.group(1))) if source_header else None)
+    filename_year = reference.year or (source_header.group(2) if source_header else None)
+    if filename_number or filename_year:
+        result.evidence.append({"campo": "Número/ano no nome original",
+                                "valor": f"{filename_number or '?'}-{filename_year or '?'}",
+                                "trecho": path.name, "pagina": None,
+                                "metodo": "nome original (somente referência)"})
+        if filename_number and result.number and result.number != filename_number:
+            result.divergences.append(f"Número no conteúdo ({result.number}) difere do nome original ({filename_number})")
+        if filename_year and result.year and result.year != filename_year:
+            result.divergences.append(f"Ano no conteúdo ({result.year}) difere do nome original ({filename_year})")
+        if not result.number or not result.year:
+            result.number = result.number or filename_number
+            result.year = result.year or filename_year
+            result.reason = result.reason or "Número ou ano complementado pelo nome original; requer conferência"
+            result.status = "revisar"
+            result.confidence = min(result.confidence, 60)
+            result.confidence_label = "Média"
+    if result.divergences:
+        result.status = "revisar"
+        result.reason = "; ".join(result.divergences)
+        result.confidence = min(result.confidence, 60)
+        result.confidence_label = "Média"
+        result.warnings.extend(result.divergences)
+    content_has_kind_evidence = any(
+        item.get("campo") == "Tipo do ato" and "nome original" not in item.get("metodo", "")
+        for item in result.evidence
+    )
+    if reference.kind and result.kind and content_has_kind_evidence and not kinds_equivalent(reference.kind, result.kind):
+        divergence = f"Tipo sugerido pelo nome ({reference.kind}) difere do conteúdo ({result.kind})"
+        result.divergences.append(divergence)
+        result.warnings.append(divergence)
+        result.status = "revisar"
+        result.reason = "; ".join(result.divergences)
+        result.confidence = min(result.confidence, 60)
+        result.confidence_label = "Média"
+    filename_person = clean_filename_person(reference.person)
+    if filename_person and result.kind and fold(result.kind) == "nomeacao" and re.match(
+        r"\s*(?:\d+|prof(?:essor)?|pni\b|pnii\b|ajud\b|dentistas?\b)", fold(filename_person), re.I
+    ):
+        filename_person = None
+    content_has_person_evidence = any(
+        item.get("campo") == "Pessoa" and "nome original" not in item.get("metodo", "")
+        for item in result.evidence
+    )
+    if filename_person and result.person and content_has_person_evidence and not names_equivalent(filename_person, result.person):
+        divergence = f"Pessoa no nome original ({filename_person}) difere da identificada no conteúdo ({result.person})"
+        result.divergences.append(divergence)
+        result.warnings.append(divergence)
+        result.status = "revisar"
+        result.reason = "; ".join(result.divergences)
+        result.confidence = min(result.confidence, 60)
+        result.confidence_label = "Média"
+    if not result.suggested and reference.suggested:
+        result.suggested = reference.suggested
+        result.status = "revisar"
+        result.confidence = min(result.confidence, 35)
+        result.confidence_label = "Baixa"
+        result.reason = result.reason or "Sugestão complementar baseada no nome original; conteúdo insuficiente"
+    return result
 
 
 def parse_dismissal_filename(filename: str) -> tuple[str, str, str, str | None] | None:
@@ -1044,27 +1453,25 @@ def run(folder: Path, dry_run: bool = True, limit: int | None = None, report: Pa
         result = analyze(source)
         if result.suggested:
             dest = available_destination(source, result.suggested)
-            if dest is None:
-                existing = source.with_name(result.suggested)
-                dest = duplicate_destination(source, existing, result, planned_names)
-                if dest:
-                    result.suggested = dest.name
             if dest is None or (dest.name.casefold() in planned_names and dest.name.casefold() != source.name.casefold()):
                 result.status = "revisar"
-                result.reason = "Destino já existe ou foi sugerido para outro arquivo; original preservado"
-                result.suggested = None
+                result.reason = "Colisão: destino já existe ou foi sugerido para outro arquivo; original preservado"
+                result.confidence_label = "Baixa"
+                result.confidence = min(result.confidence, 35)
             else:
                 planned_names.add(dest.name.casefold())
-                if not dry_run and dest != source:
+                if not dry_run and result.status == "aprovado" and dest != source:
                     try:
                         source.rename(dest)  # No sobrescrita no Windows se o destino existir.
                         result.status = "renomeado"
                     except OSError as exc:
                         result.status = "revisar"
                         result.reason = f"Falha ao renomear; original mantido: {exc}"
+                elif not dry_run and result.status != "aprovado":
+                    result.warnings.append("Renomeação ignorada porque o documento exige revisão")
         results.append(result)
         print(json.dumps(asdict(result), ensure_ascii=False))
-    with log_path.open("a", encoding="utf-8") as log:
+    with log_path.open("w", encoding="utf-8") as log:
         for result in results:
             log.write(json.dumps(asdict(result), ensure_ascii=False) + "\n")
     return results
@@ -1078,7 +1485,7 @@ def main() -> int:
     parser.add_argument("--relatorio", type=Path, help="Caminho do relatório JSONL")
     args = parser.parse_args()
     results = run(args.pasta, dry_run=not args.renomear, limit=args.limite, report=args.relatorio)
-    print(f"Arquivos analisados: {len(results)} | revisão manual: {sum(r.status == 'revisar' for r in results)} | modo: {'renomeação' if args.renomear else 'simulação'}")
+    print(f"Arquivos analisados: {len(results)} | aprovados: {sum(r.status == 'aprovado' for r in results)} | revisão: {sum(r.status in {'revisar', 'não identificado'} for r in results)} | modo: {'renomeação' if args.renomear else 'simulação'}")
     return 0
 
 

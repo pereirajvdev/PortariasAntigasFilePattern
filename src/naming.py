@@ -43,6 +43,22 @@ def fold(text: str) -> str:
 
 
 def normalize_person(name: str) -> str:
+    # Nomes legados podem anexar o cargo com underscore ou hífen. Separe o
+    # cargo do nome e expanda as abreviações conhecidas.
+    name = re.sub(r"\s*_\s*", " - ", name)
+    assistant_coord = re.search(
+        r"\s+-\s+(?:assis\s+coord|assistente\s+de\s+coordena[cç][aã]o)\s*$",
+        name,
+        re.IGNORECASE,
+    )
+    if assistant_coord:
+        name = name[:assistant_coord.start()] + " - Secretaria - Assistente de Coordenação"
+    else:
+        coordinator_service = re.search(
+            r"\s+-\s+coordenado(?:r)?\s+de\s+servi[cç]o\s*$", name, re.IGNORECASE
+        )
+        if coordinator_service:
+            name = name[:coordinator_service.start()] + " - Secretaria - Coordenador de Serviço"
     words = re.sub(r"\s+", " ", name).strip().casefold().title().split()
     return " ".join(word.casefold() if word.casefold() in NAME_PARTICLES else word for word in words)
 

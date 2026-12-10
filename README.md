@@ -22,6 +22,20 @@ python src/main.py "C:\caminho\para\documentos" --renomear
 
 Os resultados são impressos em JSON Lines e registrados em `portarias_nomeacao_resultados.jsonl`; `--relatorio` define outro caminho. A extensão original é preservada.
 
+## Análise integral e revisão
+
+O processamento analisa primeiro o conteúdo extraído do ato. Em PDFs, usa a camada de texto por página e recorre ao OCR quando ela está ausente ou apresenta sinais de leitura insuficiente. Em arquivos `.doc`, mantém a extração local já existente. O nome atual do arquivo serve apenas como referência complementar; campos obtidos somente dele ficam marcados para revisão.
+
+Cada linha do relatório JSONL contém os dados identificados, evidências com trecho, página e método de extração, divergências em relação ao nome original, nome sugerido, nível de confiança e motivo de revisão. Documentos com dados essenciais incertos, divergências ou colisões não são renomeados automaticamente. A simulação é obrigatória por padrão; a opção `--renomear` só renomeia documentos aprovados e nunca substitui destinos existentes.
+
+Exemplo para gerar apenas a simulação:
+
+```powershell
+python src/main.py "C:\caminho\para\documentos" --relatorio "C:\caminho\para\simulacao.jsonl"
+```
+
+O processamento analisa os arquivos diretamente dentro da pasta informada, sem percorrer subpastas.
+
 ## Identificação e nomenclatura
 
 O código reaproveita as convenções do PortariaSarh para nomes próprios, setores e nomes completos já padronizados. Para nomes incompletos ou em formatos antigos, analisa o conteúdo. Se o número ou ano do conteúdo divergir do nome original, o conteúdo prevalece e a divergência é registrada no relatório.
