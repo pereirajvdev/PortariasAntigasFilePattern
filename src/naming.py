@@ -10,7 +10,7 @@ from pathlib import Path
 SECTORS = {
     "SEMS", "SEDUC", "SEMOSP", "SEFIN", "SARH", "SECOM", "SEDEC", "SEMAP",
     "SEMOB", "SESP", "SEMCI", "SEDESO", "SEGOV", "PGM", "SEMMADA", "SEPLAN",
-    "SESMT", "SELTC", "SEMA", "SIC",
+    "SESMT", "SELTC", "SEMA", "SIC", "SEMASCAD",
 }
 
 SECTOR_ALIASES = {
